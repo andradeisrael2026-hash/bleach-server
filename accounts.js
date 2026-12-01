@@ -6,6 +6,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const os = require("os");
 
 const USER_RE = /^[A-Za-z0-9_]{3,14}$/;
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;   // 30 días
@@ -19,28 +20,43 @@ function hashPassword(password, salt) {
 function create(opts) {
   opts = opts || {};
   const file = opts.file || null;
+  // Respaldo: si la carpeta del proyecto no se puede escribir (p. ej. en un hosting), se usa la carpeta temporal del sistema.
+  // El respaldo depende de la ruta principal: cada almacén tiene su propio respaldo y no se mezclan cuentas entre instancias.
+  const fallback = opts.fallbackFile !== undefined ? opts.fallbackFile : (file
+    ? path.join(os.tmpdir(), "bleach-soul-warriors", crypto.createHash("sha1").update(path.resolve(file)).digest("hex").slice(0, 12), "accounts.json")
+    : null);
   const now = opts.now || (() => Date.now());
   let store = { users: {}, sessions: {} };
-  if (file) {
+  function readStore(f) {
     try {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (raw && typeof raw === "object" && raw.users && raw.sessions) store = raw;
-    } catch (e) { /* sin cuentas previas */ }
+      const raw = JSON.parse(fs.readFileSync(f, "utf8"));
+      if (raw && typeof raw === "object" && raw.users && raw.sessions) return raw;
+    } catch (e) { /* sin cuentas en esa ruta */ }
+    return null;
+  }
+  if (file) {
+    store = readStore(file) || (fallback && fallback !== file ? readStore(fallback) : null) || store;
   }
   const fails = {}; // usuario -> { n, until } (solo en memoria)
 
+  function writeTo(f) {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    const tmp = f + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(store));
+    fs.renameSync(tmp, f);
+  }
   function save() {
     if (!file) return true;
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = file + ".tmp";
-      // Limpia sesiones caducadas antes de guardar
-      const t = now();
-      Object.keys(store.sessions).forEach(k => { if (store.sessions[k].exp < t) delete store.sessions[k]; });
-      fs.writeFileSync(tmp, JSON.stringify(store));
-      fs.renameSync(tmp, file);
-      return true;
-    } catch (e) { return false; }
+    // Limpia sesiones caducadas antes de guardar
+    const t = now();
+    Object.keys(store.sessions).forEach(k => { if (store.sessions[k].exp < t) delete store.sessions[k]; });
+    const targets = [file];
+    if (fallback && fallback !== file) targets.push(fallback);
+    for (const f of targets) {
+      try { writeTo(f); return true; }
+      catch (e) { console.error("Cuentas: no se pudo guardar en " + f + " (" + (e.code || e.message) + ")"); }
+    }
+    return false;
   }
 
   function session(token) {
