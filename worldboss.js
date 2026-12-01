@@ -17,6 +17,9 @@ const MAX_HIT = 3000;             // daño máximo por informe (escala de jefe)
 const MAX_REPORTS_PER_SEC = 8;    // informes por segundo y jugador
 const MAX_DMG_PER_SEC = 12000;    // daño máximo por segundo y jugador
 const DEFAULT_REPEAT_YEN = 10000;
+const FIGHT_GAP_MS = 60 * 1000;             // informes separados más de 60 s: la pelea anterior ya terminó
+const REST_MS = 5 * 60 * 60 * 1000;         // descanso obligatorio tras cada pelea: 5 horas
+const MAX_DURATION_MS = 24 * 60 * 60 * 1000;
 const ID_RE = /^[a-z0-9_-]{1,40}$/;
 const REWARD_ID_RE = /^[a-z0-9_]{1,40}$/;
 const PID_RE = /^[A-Za-z0-9_-]{1,40}$/;
@@ -44,16 +47,9 @@ const DEFAULT_CONFIG = {
     }
   },
   "events": [
-    {
-      "id": "wb-2026-12-05",
-      "boss": "aizen_mundial",
-      "start": "2026-12-05T20:00:00Z"
-    },
-    {
-      "id": "wb-2026-12-12",
-      "boss": "aizen_mundial",
-      "start": "2026-12-12T20:00:00Z"
-    }
+    { "id": "wb-ahora", "boss": "aizen_mundial", "start": "now", "durationMs": 18000000 },
+    { "id": "wb-2026-12-05", "boss": "aizen_mundial", "start": "2026-12-05T20:00:00Z", "durationMs": 18000000 },
+    { "id": "wb-2026-12-12", "boss": "aizen_mundial", "start": "2026-12-12T20:00:00Z", "durationMs": 18000000 }
   ]
 };
 
@@ -92,12 +88,21 @@ function validateConfig(cfg) {
     if (seen[e.id]) throw new Error("evento duplicado: " + e.id);
     seen[e.id] = true;
     if (!bosses[e.boss]) throw new Error("evento " + e.id + " usa un jefe inexistente");
-    if (e.durationMs !== undefined) throw new Error("durationMs no se usa: el evento dura hasta que el jefe sea derrotado (" + e.id + ")");
-    const start = Date.parse(e.start);
-    if (!isFinite(start)) throw new Error("fecha no válida en " + e.id);
-    events.push({ id: e.id, boss: e.boss, start });
+    // durationMs: el evento termina pasado ese tiempo si el jefe sigue vivo. Sin durationMs no termina nunca.
+    let durationMs = 0;
+    if (e.durationMs !== undefined) {
+      if (!isInt(e.durationMs) || e.durationMs < 60000 || e.durationMs > MAX_DURATION_MS) throw new Error("durationMs fuera de rango (1 min a 24 h) en " + e.id);
+      durationMs = e.durationMs;
+    }
+    // start "now": el evento empieza cuando se crea su estado (ver create)
+    let start = null;
+    if (e.start !== "now") {
+      start = Date.parse(e.start);
+      if (!isFinite(start)) throw new Error("fecha no válida en " + e.id);
+    }
+    events.push({ id: e.id, boss: e.boss, start, durationMs });
   }
-  events.sort((a, b) => a.start - b.start);
+  events.sort((a, b) => (a.start || 0) - (b.start || 0));
   return { bosses, events, repeatYen };
 }
 
@@ -114,12 +119,12 @@ function create(config, opts) {
   const saveDelay = opts.saveDelayMs || 0;   // 0 = escribe al instante; el servidor usa un retardo para agrupar golpes
   const model = validateConfig(config);
   const file = opts.file || null;
-  let state = { events: {}, rewarded: {} };
+  let state = { events: {}, rewarded: {}, fights: {} };
   if (file) {
     try {
       const raw = JSON.parse(fs.readFileSync(file, "utf8"));
       if (raw && typeof raw === "object" && raw.events && typeof raw.events === "object") {
-        state = { events: raw.events, rewarded: raw.rewarded && typeof raw.rewarded === "object" ? raw.rewarded : {} };
+        state = { events: raw.events, rewarded: raw.rewarded && typeof raw.rewarded === "object" ? raw.rewarded : {}, fights: raw.fights && typeof raw.fights === "object" ? raw.fights : {} };
       }
     } catch (e) { /* sin estado previo: se empieza de cero */ }
   }
@@ -172,7 +177,17 @@ function create(config, opts) {
     const r = state.events[e.id];
     if (r && r.defeated) return "derrotado";
     if (now < e.start) return "programado";
+    if (e.durationMs && now >= e.start + e.durationMs) return "terminado";
     return "activo";
+  }
+
+  // Descanso pendiente de un jugador (0 si puede combatir). Una pelea termina cuando pasan más de FIGHT_GAP_MS sin informes.
+  function restUntil(pid, now) {
+    const f = state.fights[pid];
+    if (!f) return 0;
+    let until = f.until || 0;
+    if (f.last && now - f.last > FIGHT_GAP_MS) until = Math.max(until, f.last + REST_MS);
+    return until > now ? until : 0;
   }
 
   // Lista para mostrar en el cliente. Solo datos públicos.
@@ -188,7 +203,8 @@ function create(config, opts) {
       return {
         id: e.id, boss: e.boss, name: boss.name, status: st,
         start: e.start, hp, maxHp: boss.maxHp,
-        phase: st === "activo" || st === "derrotado" ? phaseOf(hp, boss.maxHp) : 1,
+        phase: st === "activo" || st === "derrotado" || st === "terminado" ? phaseOf(hp, boss.maxHp) : 1,
+        end: e.durationMs ? e.start + e.durationMs : 0,
         participants: participants.length, top: participants,
         nextStart: st === "programado" ? e.start : null
       };
@@ -212,6 +228,12 @@ function create(config, opts) {
     if (!rt || now - rt.t >= 1000) rt = rate[pid] = { t: now, n: 0, dmg: 0 };
     if (rt.n >= MAX_REPORTS_PER_SEC || rt.dmg + amount > MAX_DMG_PER_SEC) return { ok: false, reason: "demasiados_informes" };
     rt.n++; rt.dmg += amount;
+
+    const rest = restUntil(pid, now);
+    if (rest) return { ok: false, reason: "en_descanso", until: rest };
+    const f = state.fights[pid] || { last: 0, until: 0 };
+    if (f.last && now - f.last > FIGHT_GAP_MS) f.until = Math.max(f.until || 0, f.last + REST_MS);   // la pelea anterior termina: empieza su descanso
+    f.last = now; state.fights[pid] = f;
 
     const boss = model.bosses[e.boss];
     const applied = Math.min(amount, r.hp);       // nunca baja de 0
@@ -256,7 +278,19 @@ function create(config, opts) {
     return { ok: true, reward };
   }
 
-  return { status, damage, claim, flush, statusOf: (id, now) => { const e = ev(id); return e ? statusOf(e, now) : null; }, _state: () => state, _model: model, _save: save };
+  // Eventos con start "now": su inicio queda guardado la primera vez que se crea su estado.
+  let changed = false;
+  for (const e of model.events) {
+    if (e.start !== null) continue;
+    const boss = model.bosses[e.boss];
+    let r = state.events[e.id];
+    if (!r) { r = state.events[e.id] = { hp: boss.maxHp, defeated: false, defeatedAt: 0, damage: {}, claimed: {}, startedAt: Date.now() }; changed = true; }
+    if (!r.startedAt) { r.startedAt = Date.now(); changed = true; }
+    e.start = r.startedAt;
+  }
+  if (changed) writeFile();
+
+  return { status, damage, claim, flush, restUntil: (pid, now) => restUntil(pid, now), statusOf: (id, now) => { const e = ev(id); return e ? statusOf(e, now) : null; }, _state: () => state, _model: model, _save: save };
 }
 
 function load(configFile, stateFile, opts) {
@@ -270,4 +304,4 @@ function load(configFile, stateFile, opts) {
   return create(config, Object.assign({ file: stateFile }, opts || {}));
 }
 
-module.exports = { create, load, DEFAULT_CONFIG, validateConfig, phaseOf, MAX_HIT, MAX_REPORTS_PER_SEC, MAX_DMG_PER_SEC, DEFAULT_REPEAT_YEN };
+module.exports = { create, load, DEFAULT_CONFIG, validateConfig, phaseOf, MAX_HIT, MAX_REPORTS_PER_SEC, MAX_DMG_PER_SEC, DEFAULT_REPEAT_YEN, FIGHT_GAP_MS, REST_MS };

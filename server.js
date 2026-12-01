@@ -32,6 +32,7 @@ process.on("SIGTERM", () => process.exit(0));
 process.on("SIGINT", () => process.exit(0));
 // Cuentas para los jefes: el daño y las recompensas se atribuyen a la cuenta, no al dispositivo.
 const ACCOUNTS = require("./accounts");
+const CODES = require("./codes");   // códigos de canje (hash en el servidor)
 const ACCOUNTS_FILE = process.env.ACCOUNTS_FILE || require("path").join(__dirname, "data", "accounts.json");
 const accounts = ACCOUNTS.create({ file: ACCOUNTS_FILE });
 
@@ -413,7 +414,9 @@ function handleMessage(socket, msg) {
     case "boss_status": {
       // serverNow permite al cliente calcular la cuenta atrás con la hora del servidor, no con la suya.
       const now = Date.now();
-      send(socket, { type: "boss_status", serverNow: now, events: wb ? wb.status(now) : [] });
+      // restUntil: hasta cuándo debe descansar esta cuenta tras su última pelea (0 = puede combatir)
+      const restUntil = wb && socket.accountId ? wb.restUntil(socket.accountId, now) : 0;
+      send(socket, { type: "boss_status", serverNow: now, events: wb ? wb.status(now) : [], restUntil });
       break;
     }
     case "account_register":
@@ -423,27 +426,34 @@ function handleMessage(socket, msg) {
         : accounts.login(msg.name, msg.password);
       if (r.ok) { socket.accountId = r.id; socket.accountName = r.name; }
       send(socket, { type: "account_result", ok: r.ok, reason: r.reason || null,
-        token: r.ok ? r.token : null, name: r.ok ? r.name : null });
+        token: r.ok ? r.token : null, name: r.ok ? r.name : null, perks: r.ok ? CODES.perksOf(accounts.redeemedOf(r.id)) : null });
       break;
     }
     case "boss_enter": {
       // JEFE MUNDIAL sin contraseña: identidad = nombre (ver accounts.enterByName)
       const r = accounts.enterByName(msg.name, msg.secret);
       if (r.ok) { socket.accountId = r.id; socket.accountName = r.name; }
-      send(socket, { type: "account_result", ok: r.ok, reason: r.reason || null, token: null, name: r.ok ? r.name : null });
+      send(socket, { type: "account_result", ok: r.ok, reason: r.reason || null, token: null, name: r.ok ? r.name : null, perks: r.ok ? CODES.perksOf(accounts.redeemedOf(r.id)) : null });
       break;
     }
     case "account_resume": {
       const r = accounts.resume(msg.token);
       if (r.ok) { socket.accountId = r.id; socket.accountName = r.name; }
       send(socket, { type: "account_result", ok: r.ok, reason: r.reason || null,
-        token: null, name: r.ok ? r.name : null });
+        token: null, name: r.ok ? r.name : null, perks: r.ok ? CODES.perksOf(accounts.redeemedOf(r.id)) : null });
       break;
     }
     case "account_logout": {
       accounts.logout(msg.token);
       socket.accountId = null; socket.accountName = null;
       send(socket, { type: "account_result", ok: false, reason: "cerrada", token: null, name: null });
+      break;
+    }
+    case "redeem_code": {
+      // Canje de código: la cuenta sale del socket, nunca del mensaje. Un código incorrecto no cambia el progreso.
+      const r = CODES.redeem(accounts, socket.accountId, msg.code, Date.now());
+      send(socket, { type: "redeem_result", ok: !!r.ok, reason: r.reason || null, codeId: r.codeId || null,
+        perks: r.ok ? r.perks : null });
       break;
     }
     case "boss_damage": {

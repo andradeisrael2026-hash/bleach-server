@@ -156,7 +156,29 @@ function create(opts) {
     return { ok: true };
   }
 
-  return { register, login, enterByName, resume, logout, _store: () => store };
+  // Códigos de canje: cada cuenta guarda los códigos que ya canjeó (una sola vez por código).
+  function findById(id) {
+    if (typeof id !== "string") return null;
+    const keys = Object.keys(store.users);
+    for (const k of keys) if (store.users[k].id === id) return store.users[k];
+    return null;
+  }
+  function redeemedOf(id) {
+    const u = findById(id);
+    return u && u.redeemed ? Object.keys(u.redeemed) : [];
+  }
+  // Marca el código como canjeado. Si ya estaba canjeado, o no se puede guardar, no cambia nada.
+  function markRedeemed(id, codeId, now) {
+    const u = findById(id);
+    if (!u) return { ok: false, reason: "sin_cuenta" };
+    u.redeemed = u.redeemed || {};
+    if (u.redeemed[codeId]) return { ok: false, reason: "ya_canjeado" };
+    u.redeemed[codeId] = now;
+    if (!save()) { delete u.redeemed[codeId]; return { ok: false, reason: "error_guardado_cuenta" }; }
+    return { ok: true };
+  }
+
+  return { register, login, enterByName, resume, logout, redeemedOf, markRedeemed, _store: () => store };
 }
 
 module.exports = { create, USER_RE, MAX_FAILS, SESSION_MS };

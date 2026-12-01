@@ -1,0 +1,42 @@
+{
+  "repeatRewardYen": 10000,
+  "bosses": {
+    "aizen_mundial": {
+      "name": "Sosuke Aizen",
+      "maxHp": 1200000,
+      "rewards": {
+        "yen": 3000,
+        "xp": 300,
+        "titles": [
+          "titulo_rey_hueco"
+        ],
+        "emblems": [
+          "emblema_rey_hueco"
+        ],
+        "cosmetics": [
+          "cosmetico_mascara_rey"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "id": "wb-ahora",
+      "boss": "aizen_mundial",
+      "start": "now",
+      "durationMs": 18000000
+    },
+    {
+      "id": "wb-2026-12-05",
+      "boss": "aizen_mundial",
+      "start": "2026-12-05T20:00:00Z",
+      "durationMs": 18000000
+    },
+    {
+      "id": "wb-2026-12-12",
+      "boss": "aizen_mundial",
+      "start": "2026-12-12T20:00:00Z",
+      "durationMs": 18000000
+    }
+  ]
+}
